@@ -246,6 +246,9 @@ pub struct Runtime {
     kick: Notify,
     /// Wakes the `/config` refresh task (after link, on a deferral).
     pub config_kick: Notify,
+    /// Wakes the LedgerLink inbox task (ROK-2460 §3b): after each `/config`
+    /// refresh, an accepted `wow-ledgerlink` upload, an unlink or a 401.
+    pub inbox_kick: Notify,
     /// A scan (and its uploads) is running; the updater never installs
     /// mid-upload (updater.rs).
     scanning: AtomicBool,
@@ -291,6 +294,7 @@ impl Runtime {
             }),
             kick: Notify::new(),
             config_kick: Notify::new(),
+            inbox_kick: Notify::new(),
             scanning: AtomicBool::new(false),
         }
     }
@@ -399,6 +403,10 @@ impl Runtime {
             }
         }
         drop(inner);
+        if fx.ok && pending.contract == crate::manifest::WOW_LEDGERLINK.contract_id {
+            // The server may have learned the game caught up (ROK-2460 U8).
+            self.inbox_kick.notify_one();
+        }
         let path = scan_report::upload_times_path(&self.sent_path);
         if let Some(Err(e)) = uploads.map(|u| u.save(&path)) {
             self.log(format!("Could not save upload times ({e})"));
@@ -484,6 +492,7 @@ impl Runtime {
         set_link(&mut inner, Ok(false));
         drop(inner);
         self.kick();
+        self.inbox_kick.notify_one();
     }
 
     /// Remember per-collector lines (text and status together) and the 401
@@ -553,6 +562,8 @@ impl Runtime {
         inner.link_gen += 1;
         inner.relink = true;
         set_link(&mut inner, Ok(false));
+        drop(inner);
+        self.inbox_kick.notify_one();
     }
 
     /// The `/config` fetch state (reachability, covers, debounce).

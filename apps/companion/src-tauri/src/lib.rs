@@ -20,6 +20,7 @@ pub mod covers;
 pub mod dev_bridge;
 pub mod gate;
 pub mod ledgerlink_inbox;
+pub mod ledgerlink_inbox_task;
 pub mod link;
 pub mod lua_long_string;
 pub mod manifest;
@@ -106,6 +107,7 @@ pub fn run() {
             let kick = rt.clone();
             app.listen(tray::UPLOAD_NOW_EVENT, move |_| kick.kick());
             runtime::start(app.handle().clone(), rt.clone());
+            ledgerlink_inbox_task::start(app.handle().clone(), rt.clone());
             server_config::start(app.handle().clone(), rt);
             autostart::init_default(app.handle());
             // The window starts hidden (tauri.conf.json); a login-item launch

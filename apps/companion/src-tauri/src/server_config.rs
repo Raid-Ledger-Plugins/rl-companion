@@ -290,6 +290,9 @@ pub fn start(app: AppHandle, rt: Arc<Runtime>) {
     tauri::async_runtime::spawn(async move {
         loop {
             refresh(&app, &rt).await;
+            // The inbox gate reads the cached `/config` (ROK-2460 §3b): poll
+            // it after launch's first answer, a link and a server switch.
+            rt.inbox_kick.notify_one();
             tokio::select! {
                 _ = tokio::time::sleep(REFRESH_EVERY) => {}
                 _ = rt.config_kick.notified() => {}
