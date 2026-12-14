@@ -1,9 +1,11 @@
-//! The one function the dev bridge writes WoW files through (spec §7, AC-13).
-//! Exactly one file is writable: `<wowDir>/<flavor>/Interface/AddOns/
-//! LedgerLink/DevQueue.lua`, the probe queue LedgerLink reads under
-//! `/rl dev on` (ROK-2191). LedgerLink is a real addon, so its code and every
-//! other file in its folder stay unwritable, and the folder is never created:
-//! a missing LedgerLink install is [`WriteGuardError::NotInstalled`].
+//! The one function the dev bridge and the inbox task write WoW files through
+//! (spec §7, AC-13; ROK-2460 §3a). Exactly two files are writable, both in
+//! `<wowDir>/<flavor>/Interface/AddOns/LedgerLink/`: `DevQueue.lua`, the
+//! probe queue LedgerLink reads under `/rl dev on` (ROK-2191), and
+//! `Inbox.lua`, the hub's wanted guild MOTDs (ROK-2460). The allowlist is the
+//! closed [`LedgerLinkDataFile`] enum. LedgerLink is a real addon, so its code
+//! and every other file in its folder stay unwritable, and the folder is never
+//! created: a missing LedgerLink install is [`WriteGuardError::NotInstalled`].
 
 use super::health::is_flavor;
 use std::io::Write;
@@ -11,12 +13,40 @@ use std::path::{Component, Path, PathBuf};
 
 pub const LEDGERLINK_ADDON: &str = "LedgerLink";
 pub const QUEUE_FILE: &str = "DevQueue.lua";
+pub const INBOX_FILE: &str = "Inbox.lua";
+
+/// The closed set of files the Companion may write into LedgerLink's folder.
+/// Adding a variant widens the write boundary: it needs its own story.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerLinkDataFile {
+    /// `DevQueue.lua`, the dev bridge's probe queue.
+    DevQueue,
+    /// `Inbox.lua`, the `ledgerlink-inbox` v1 file.
+    Inbox,
+}
+
+impl LedgerLinkDataFile {
+    pub const ALL: [Self; 2] = [Self::DevQueue, Self::Inbox];
+
+    /// The exact file name (case-sensitive; no other spelling is allowed).
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::DevQueue => QUEUE_FILE,
+            Self::Inbox => INBOX_FILE,
+        }
+    }
+
+    /// The variant whose name is exactly `name`, byte for byte.
+    pub fn from_file_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.file_name() == name)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum WriteGuardError {
     #[error("not a WoW flavor folder: {0}")]
     BadFlavor(String),
-    #[error("refused to write anything but LedgerLink's DevQueue.lua: {0}")]
+    #[error("refused to write anything but LedgerLink's DevQueue.lua or Inbox.lua: {0}")]
     Outside(PathBuf),
     #[error("LedgerLink is not installed for this flavor: {0}")]
     NotInstalled(PathBuf),
@@ -36,13 +66,23 @@ pub fn ledgerlink_dir(wow_dir: &Path, flavor: &str) -> Result<PathBuf, WriteGuar
         .join(LEDGERLINK_ADDON))
 }
 
-/// `<wowDir>/<flavor>/Interface/AddOns/LedgerLink/DevQueue.lua`.
-pub fn queue_path(wow_dir: &Path, flavor: &str) -> Result<PathBuf, WriteGuardError> {
-    Ok(ledgerlink_dir(wow_dir, flavor)?.join(QUEUE_FILE))
+/// `<wowDir>/<flavor>/Interface/AddOns/LedgerLink/<file>`.
+pub fn data_file_path(
+    wow_dir: &Path,
+    flavor: &str,
+    file: LedgerLinkDataFile,
+) -> Result<PathBuf, WriteGuardError> {
+    Ok(ledgerlink_dir(wow_dir, flavor)?.join(file.file_name()))
 }
 
-/// Lexical check: `target` is exactly a flavor's LedgerLink `DevQueue.lua`,
-/// reached through plain path segments only (no `..`, roots, drives).
+/// `<wowDir>/<flavor>/Interface/AddOns/LedgerLink/DevQueue.lua`.
+pub fn queue_path(wow_dir: &Path, flavor: &str) -> Result<PathBuf, WriteGuardError> {
+    data_file_path(wow_dir, flavor, LedgerLinkDataFile::DevQueue)
+}
+
+/// Lexical check: `target` is exactly a flavor's LedgerLink `DevQueue.lua` or
+/// `Inbox.lua` (a [`LedgerLinkDataFile`]), reached through plain path
+/// segments only (no `..`, roots, drives).
 pub fn assert_allowed(wow_dir: &Path, target: &Path) -> Result<(), WriteGuardError> {
     let outside = || WriteGuardError::Outside(target.to_path_buf());
     let rel = target.strip_prefix(wow_dir).map_err(|_| outside())?;
@@ -54,7 +94,9 @@ pub fn assert_allowed(wow_dir: &Path, target: &Path) -> Result<(), WriteGuardErr
         }
     }
     match parts.as_slice() {
-        [flavor, "Interface", "AddOns", LEDGERLINK_ADDON, QUEUE_FILE] if is_flavor(flavor) => {
+        [flavor, "Interface", "AddOns", LEDGERLINK_ADDON, name]
+            if is_flavor(flavor) && LedgerLinkDataFile::from_file_name(name).is_some() =>
+        {
             Ok(())
         }
         _ => Err(outside()),
