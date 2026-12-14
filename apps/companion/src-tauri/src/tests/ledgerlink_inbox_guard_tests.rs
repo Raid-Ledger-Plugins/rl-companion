@@ -112,3 +112,26 @@ fn a_symlinked_ledgerlink_folder_is_refused_for_the_inbox() {
     let _ = std::fs::remove_dir_all(wow);
     let _ = std::fs::remove_dir_all(outside);
 }
+
+/// macOS's default volume ignores case: an install spelled `Interface/Addons`
+/// is the same folder as the `AddOns` the guard builds, and must be written.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_differently_cased_addons_folder_on_macos_is_written() {
+    let wow = super::temp_dir("inbox-guard-case");
+    let on_disk = wow
+        .join(FLAVOR)
+        .join("Interface")
+        .join("Addons")
+        .join("LedgerLink");
+    std::fs::create_dir_all(&on_disk).expect("install LedgerLink as Addons");
+    let target = data_file_path(&wow, FLAVOR, LedgerLinkDataFile::Inbox).expect("flavor ok");
+    if !target.parent().is_some_and(Path::exists) {
+        return; // a case-sensitive volume: the folder is genuinely missing
+    }
+    guarded_write(&wow, &target, b"RaidLedgerInbox = [=[{}]=]\n").expect("write");
+    assert_eq!(
+        std::fs::read(on_disk.join("Inbox.lua")).expect("read"),
+        b"RaidLedgerInbox = [=[{}]=]\n"
+    );
+}

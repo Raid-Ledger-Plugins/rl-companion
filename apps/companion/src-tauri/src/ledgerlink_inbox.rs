@@ -88,10 +88,23 @@ fn bad(path: String, reason: &str) -> InvalidInbox {
 /// Parse and validate an answer body. A lone surrogate escape is refused by
 /// serde_json itself (path `""`).
 pub fn parse(bytes: &[u8]) -> Result<Inbox, InvalidInbox> {
-    let inbox: Inbox =
-        serde_json::from_slice(bytes).map_err(|e| bad(String::new(), &e.to_string()))?;
+    let inbox: Inbox = serde_json::from_slice(bytes).map_err(|e| serde_refusal(&e))?;
     validate(&inbox)?;
     Ok(inbox)
+}
+
+/// A serde refusal as a category and position only: serde's own text can
+/// quote server-sent values, and this reason reaches the user-visible log.
+fn serde_refusal(e: &serde_json::Error) -> InvalidInbox {
+    use serde_json::error::Category;
+    let what = match e.classify() {
+        Category::Syntax | Category::Eof | Category::Io => "not valid JSON",
+        Category::Data => "does not match the contract",
+    };
+    InvalidInbox {
+        path: String::new(),
+        reason: format!("{what} at line {} column {}", e.line(), e.column()),
+    }
 }
 
 /// The contract's rules (`LedgerlinkInboxSchema`), first failure wins.
@@ -215,8 +228,13 @@ pub fn is_iso_utc_millis(s: &str) -> bool {
 }
 
 /// The compact JSON of the pinned fields, in the pinned key order.
+///
+/// # Panics
+/// Never in practice: the struct holds only strings and integers, which
+/// serde_json always serialises. A failure must not pass silently as an
+/// empty long string written into the addon folder.
 pub fn inbox_json(inbox: &Inbox) -> String {
-    serde_json::to_string(inbox).unwrap_or_default()
+    serde_json::to_string(inbox).expect("an Inbox of strings and integers always serialises")
 }
 
 /// The whole `Inbox.lua`: `RaidLedgerInbox = [=…=[<json>]=…=]\n`.

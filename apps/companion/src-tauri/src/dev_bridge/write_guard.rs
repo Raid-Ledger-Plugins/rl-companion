@@ -136,11 +136,16 @@ pub fn guarded_write(wow_dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), 
     Ok(write_new_then_rename(target, bytes, None)?)
 }
 
-/// Path equality as the filesystem sees it: Windows paths are
-/// case-insensitive, so an install's `Interface\Addons` matches the
-/// `Interface/AddOns` this module builds (review MINOR-D4).
+/// The platform's default volume ignores case: Windows (NTFS) and macOS
+/// (APFS/HFS+ default). There `canonicalize` returns the on-disk spelling,
+/// so an install's `Interface/Addons` must still match the `AddOns` built here.
+const CASE_INSENSITIVE_FS: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Path equality as the filesystem sees it: on a case-insensitive platform
+/// an install's `Interface\Addons` matches the `Interface/AddOns` this
+/// module builds (review MINOR-D4).
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
+    if CASE_INSENSITIVE_FS {
         lower_parts(a) == lower_parts(b)
     } else {
         a == b
@@ -149,7 +154,7 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 /// `child` is `root` or under it, compared like [`same_path`].
 pub fn path_inside(child: &Path, root: &Path) -> bool {
-    if cfg!(windows) {
+    if CASE_INSENSITIVE_FS {
         lower_parts(child).starts_with(&lower_parts(root))
     } else {
         child.starts_with(root)

@@ -28,6 +28,9 @@ use tauri::{AppHandle, Manager};
 /// Poll while the gate holds (spec Q2).
 pub const POLL_EVERY: Duration = Duration::from_secs(5 * 60);
 
+/// [`Plan::Keep`]'s reason when the token store cannot be read.
+pub const TOKEN_UNREADABLE: &str = "token store unreadable";
+
 /// What one flavor's `Inbox.lua` got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileAction {
@@ -47,7 +50,8 @@ pub enum FileAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
     Write(Inbox),
-    /// Write the empty inbox only over a file that holds one (D13).
+    /// Write the empty inbox only over a file that holds a non-empty one
+    /// (D13): gate false, unlinked, 401, or an empty answer.
     Clear,
     /// A blip: keep the last file.
     Keep(String),
@@ -66,11 +70,14 @@ pub fn gate(cfg: &AppConfig, linked: bool) -> bool {
 }
 
 /// The fetch outcome's plan (a 401 also revokes the token, in [`poll_once`]).
+/// An empty answer (200 with no guilds, or a 404 from an older server)
+/// follows D13's clear-only rule like a 401: a linked user with nothing
+/// wanted gets no write into the addon folder unless a real inbox is there.
 pub fn plan(fetched: Result<Inbox, FetchError>) -> Plan {
     match fetched {
+        Ok(inbox) if inbox.guilds.is_empty() => Plan::Clear,
         Ok(inbox) => Plan::Write(inbox),
-        Err(FetchError::Empty) => Plan::Write(Inbox::empty()),
-        Err(FetchError::Unauthorized) => Plan::Clear,
+        Err(FetchError::Empty | FetchError::Unauthorized) => Plan::Clear,
         Err(e @ (FetchError::Transient(_) | FetchError::Invalid(_))) => Plan::Keep(e.to_string()),
     }
 }
@@ -188,16 +195,17 @@ async fn apply(dir: PathBuf, plan: Plan) -> Vec<(String, FileAction)> {
 /// each flavor's action (the caller logs).
 pub async fn poll_once(shared: &Shared, rt: &Runtime) -> (Plan, Vec<(String, FileAction)>) {
     let cfg = shared.config();
-    let token = shared.token().ok().flatten();
-    let plan = match &token {
-        Some(t) if gate(&cfg, true) => {
-            let fetched = fetch(&cfg.server_url, t).await;
+    let plan = match shared.token() {
+        // A keychain blip is not an unlink: keep the last file.
+        Err(_) => Plan::Keep(TOKEN_UNREADABLE.to_owned()),
+        Ok(Some(t)) if gate(&cfg, true) => {
+            let fetched = fetch(&cfg.server_url, &t).await;
             if matches!(fetched, Err(FetchError::Unauthorized)) {
-                revoke_after_401(shared, rt, &cfg.server_url, t);
+                revoke_after_401(shared, rt, &cfg.server_url, &t);
             }
             plan(fetched)
         }
-        _ => Plan::Clear,
+        Ok(_) => Plan::Clear,
     };
     let actions = match wow_dir(&cfg) {
         Some(dir) => apply(dir, plan.clone()).await,

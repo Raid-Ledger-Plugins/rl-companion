@@ -252,3 +252,21 @@ async fn fetch_reports_an_unreachable_server_as_transient() {
     let got = fetch("http://127.0.0.1:9", &token).await;
     assert!(matches!(got, Err(FetchError::Transient(_))), "{got:?}");
 }
+
+/// A serde refusal reaches the user-visible log: it names a category and a
+/// position, never a server-sent value.
+#[test]
+fn a_serde_refusal_never_quotes_the_server_value() {
+    let wrong_type = parse(br#"{"inboxVersion":"SECRET_VALUE","guilds":[]}"#).expect_err("type");
+    let text = wrong_type.to_string();
+    assert!(!text.contains("SECRET_VALUE"), "{text}");
+    assert!(
+        text.contains("does not match the contract at line 1 column"),
+        "{text}"
+    );
+    let broken = parse(b"{\"inboxVersion\":1,").expect_err("eof");
+    assert!(
+        broken.reason.starts_with("not valid JSON at line 1"),
+        "{broken}"
+    );
+}

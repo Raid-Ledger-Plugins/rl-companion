@@ -325,12 +325,13 @@ fn write_guard_compares_folder_case_like_the_filesystem() {
         lower_parts(built),
         lower_parts(Path::new("C:/WoW/_retail_/Interface/AddOns"))
     );
-    // Windows (case-insensitive) accepts the differently-cased install; other
-    // platforms keep the exact compare.
-    assert_eq!(same_path(built, on_disk), cfg!(windows));
+    // Windows and macOS (case-insensitive by default) accept the
+    // differently-cased install; other platforms keep the exact compare.
+    let insensitive = cfg!(any(windows, target_os = "macos"));
+    assert_eq!(same_path(built, on_disk), insensitive);
     assert_eq!(
         path_inside(on_disk, Path::new("C:/WoW/_retail_/Interface/AddOns")),
-        cfg!(windows)
+        insensitive
     );
     assert!(same_path(built, built) && path_inside(built, built));
 }

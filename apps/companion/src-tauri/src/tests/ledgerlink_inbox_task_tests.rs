@@ -5,11 +5,11 @@
 use super::TOKEN;
 use crate::ledgerlink_inbox::{parse, render, Inbox};
 use crate::ledgerlink_inbox_task::{
-    assigns_inbox, current_inbox_guild_names, gate, poll_once, FileAction, Plan,
+    assigns_inbox, current_inbox_guild_names, gate, poll_once, FileAction, Plan, TOKEN_UNREADABLE,
 };
 use crate::runtime::Runtime;
 use crate::state::Shared;
-use crate::token::DeviceToken;
+use crate::token::{DeviceToken, TokenError, TokenStore};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use wiremock::matchers::{method, path};
@@ -19,6 +19,7 @@ const ROUTE: &str = "/api/companion/v1/ledgerlink-inbox";
 const ERA: &str = "_classic_era_";
 const RETAIL: &str = "_retail_";
 const STUB: &str = "-- RaidLedgerInbox is written by the Raid Ledger Companion.\n";
+const EMPTY_ANSWER: &[u8] = br#"{"inboxVersion":1,"guilds":[]}"#;
 
 fn fixture(name: &str) -> Vec<u8> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -165,15 +166,106 @@ async fn a_401_writes_the_empty_inbox_and_drops_the_link() {
 }
 
 #[tokio::test]
-async fn a_404_from_an_older_server_writes_the_empty_inbox() {
+async fn a_404_from_an_older_server_clears_a_real_inbox_and_keeps_the_link() {
     let e = env("404").await;
     answer(&e, 200, Some(fixture("one-guild.json"))).await;
     poll_once(&e.shared, &e.rt).await;
     answer(&e, 404, None).await;
     let (plan, _) = poll_once(&e.shared, &e.rt).await;
-    assert_eq!(plan, Plan::Write(Inbox::empty()));
+    assert_eq!(plan, Plan::Clear);
     assert_eq!(read(&inbox_file(&e.wow, ERA)), empty());
     assert!(e.shared.token().expect("store").is_some());
+}
+
+/// D13 for an empty answer (200 no guilds, or 404): only a non-empty inbox
+/// is rewritten; the stub, an already-empty file and a missing file are not.
+#[tokio::test]
+async fn an_empty_answer_writes_only_over_a_non_empty_inbox() {
+    for (status, body) in [(200, Some(EMPTY_ANSWER.to_vec())), (404, None)] {
+        let e = env(&format!("empty-answer-{status}")).await;
+        std::fs::create_dir_all(ll(&e.wow, RETAIL)).expect("retail ll");
+        std::fs::write(inbox_file(&e.wow, ERA), STUB).expect("era stub");
+        let stub_time = age(&inbox_file(&e.wow, ERA));
+        answer(&e, status, body.clone()).await;
+        let (plan, actions) = poll_once(&e.shared, &e.rt).await;
+        assert_eq!(plan, Plan::Clear, "{status}");
+        assert_eq!(
+            actions,
+            vec![
+                (ERA.to_owned(), FileAction::Left),
+                (RETAIL.to_owned(), FileAction::Left),
+            ],
+            "{status}: stub and missing file left"
+        );
+        assert_eq!(read(&inbox_file(&e.wow, ERA)), STUB);
+        assert_eq!(mtime(&inbox_file(&e.wow, ERA)), stub_time);
+        assert!(
+            !inbox_file(&e.wow, RETAIL).exists(),
+            "{status}: file created"
+        );
+        std::fs::write(inbox_file(&e.wow, ERA), rendered("one-guild.json")).expect("era");
+        let (_, actions) = poll_once(&e.shared, &e.rt).await;
+        assert_eq!(
+            actions[0],
+            (ERA.to_owned(), FileAction::Written),
+            "{status}"
+        );
+        assert_eq!(read(&inbox_file(&e.wow, ERA)), empty());
+        let empty_time = age(&inbox_file(&e.wow, ERA));
+        let (_, actions) = poll_once(&e.shared, &e.rt).await;
+        assert_eq!(actions[0], (ERA.to_owned(), FileAction::Left), "{status}");
+        assert_eq!(mtime(&inbox_file(&e.wow, ERA)), empty_time);
+    }
+}
+
+#[tokio::test]
+async fn a_non_empty_answer_replaces_the_shipped_stub() {
+    let e = env("over-stub").await;
+    std::fs::write(inbox_file(&e.wow, ERA), STUB).expect("stub");
+    answer(&e, 200, Some(fixture("one-guild.json"))).await;
+    let (_, actions) = poll_once(&e.shared, &e.rt).await;
+    assert_eq!(actions[0], (ERA.to_owned(), FileAction::Written));
+    assert_eq!(read(&inbox_file(&e.wow, ERA)), rendered("one-guild.json"));
+}
+
+/// A keychain that cannot be read right now.
+struct BrokenStore;
+
+impl TokenStore for BrokenStore {
+    fn load(&self, _: &str) -> Result<Option<DeviceToken>, TokenError> {
+        Err(TokenError::Keychain("locked".into()))
+    }
+    fn save(&self, _: &str, _: &DeviceToken) -> Result<(), TokenError> {
+        Err(TokenError::Keychain("locked".into()))
+    }
+    fn clear(&self, _: &str) -> Result<(), TokenError> {
+        Err(TokenError::Keychain("locked".into()))
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_token_store_keeps_the_last_file_and_never_fetches() {
+    let e = env("token-blip").await;
+    let file = inbox_file(&e.wow, ERA);
+    std::fs::write(&file, rendered("one-guild.json")).expect("era");
+    let old = age(&file);
+    e.server.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&e.server)
+        .await;
+    let blip = Shared::new(
+        super::temp_dir("inbox-task-token-blip-cfg").join("config.json"),
+        Box::new(BrokenStore),
+    );
+    let cfg = e.shared.config();
+    blip.update_config(|c| *c = cfg).expect("save config");
+    let (plan, actions) = poll_once(&blip, &e.rt).await;
+    assert_eq!(plan, Plan::Keep(TOKEN_UNREADABLE.to_owned()));
+    assert!(actions.is_empty());
+    assert_eq!(read(&file), rendered("one-guild.json"));
+    assert_eq!(mtime(&file), old);
 }
 
 #[tokio::test]
@@ -183,10 +275,29 @@ async fn a_5xx_or_an_invalid_answer_keeps_the_last_file() {
     answer(&e, 200, Some(fixture("one-guild.json"))).await;
     poll_once(&e.shared, &e.rt).await;
     let old = age(&file);
-    for (status, body) in [(503, None), (200, Some(b"{\"inboxVersion\":2}".to_vec()))] {
+    let mut bad_sha: serde_json::Value =
+        serde_json::from_slice(&fixture("one-guild.json")).expect("json");
+    bad_sha["guilds"][0]["motdSha256"] = "0".repeat(64).into();
+    let cases = [
+        (503, None, "HTTP 503"),
+        (
+            200,
+            Some(br#"{"inboxVersion":2,"guilds":[]}"#.to_vec()),
+            "`inboxVersion`",
+        ),
+        (
+            200,
+            Some(serde_json::to_vec(&bad_sha).expect("bytes")),
+            "`guilds.0.motdSha256`",
+        ),
+    ];
+    for (status, body, why) in cases {
         answer(&e, status, body).await;
         let (plan, actions) = poll_once(&e.shared, &e.rt).await;
-        assert!(matches!(plan, Plan::Keep(_)), "{status}: {plan:?}");
+        assert!(
+            matches!(&plan, Plan::Keep(reason) if reason.contains(why)),
+            "{status}: {plan:?}"
+        );
         assert!(actions.is_empty());
         assert_eq!(read(&file), rendered("one-guild.json"));
         assert_eq!(mtime(&file), old);
