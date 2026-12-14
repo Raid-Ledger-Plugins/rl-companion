@@ -223,7 +223,9 @@ fn note(plan: &Plan, actions: &[(String, FileAction)]) -> Option<String> {
         })
         .collect();
     if let Plan::Keep(why) = plan {
-        parts.push(format!("LedgerLink inbox not refreshed ({why}); kept the last file"));
+        parts.push(format!(
+            "LedgerLink inbox not refreshed ({why}); kept the last file"
+        ));
     }
     (!parts.is_empty()).then(|| parts.join("; "))
 }
