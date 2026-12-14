@@ -33,6 +33,8 @@ mod dev_bridge_snapshot_route_tests;
 mod dev_bridge_snapshot_tests;
 mod dev_bridge_unit_tests;
 mod gate_tests;
+mod ledgerlink_inbox_guard_tests;
+mod ledgerlink_inbox_tests;
 mod link_tests;
 mod poll_tests;
 mod registry_gating_tests;
