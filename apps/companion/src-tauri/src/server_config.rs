@@ -248,7 +248,9 @@ pub async fn refresh(app: &AppHandle, rt: &Runtime) {
         .app_data_dir()
         .map(|d| d.join(COVERS_DIR))
         .unwrap_or_default();
-    let token = shared.token().ok().flatten();
+    // The token for the SAME origin the request goes to: a server switch
+    // between two config reads must never pair A's URL with B's token.
+    let token = shared.token_for(&before.server_url).ok().flatten();
     let fetched = match &token {
         Some(t) => Some(fetch(&before.server_url, t).await),
         None => None,

@@ -563,3 +563,22 @@ async fn a_wow_folder_change_clears_the_old_root_and_fills_the_new_one() {
     let (_, actions) = poll_once(&e.shared, &e.rt).await;
     assert_eq!(actions[0], (ERA.to_owned(), FileAction::Written));
 }
+
+/// `token_for` answers for the origin it is given, never the configured one:
+/// the read every fetch uses, so a request and its token share an origin.
+#[test]
+fn token_for_reads_the_named_origin_not_the_current_server() {
+    let shared = Shared::new(
+        super::temp_dir("inbox-task-token-for").join("config.json"),
+        Box::new(crate::token::MemoryStore::default()),
+    );
+    let a = DeviceToken::parse(TOKEN).expect("a token");
+    let b = DeviceToken::parse(&TOKEN.replace("AbCd", "ZzZz")).expect("b token");
+    shared.save_token("https://a.example", &a).expect("save a");
+    shared.save_token("https://b.example", &b).expect("save b");
+    shared
+        .update_config(|c| c.server_url = "https://a.example".to_owned())
+        .expect("config");
+    assert!(shared.token_for("https://b.example").expect("load b") == Some(b));
+    assert!(shared.token().expect("load current") == Some(a));
+}

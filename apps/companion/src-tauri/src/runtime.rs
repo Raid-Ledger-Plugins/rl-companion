@@ -823,7 +823,8 @@ async fn scan_and_upload(app: &AppHandle, rt: &Runtime) {
     let cfg = app.state::<Shared>().config();
     let registry = CollectorRegistry::from_config(&cfg);
     let shared = app.state::<Shared>();
-    let token = shared.token();
+    // Same origin as `cfg`: never another server's token (see `token_for`).
+    let token = shared.token_for(&cfg.server_url);
     let linked = token
         .as_ref()
         .map(Option::is_some)
