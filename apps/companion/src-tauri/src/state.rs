@@ -56,6 +56,13 @@ impl Shared {
         self.tokens.load(&self.config().server_url)
     }
 
+    /// Token for `origin`: callers that already hold a config snapshot pass
+    /// its `server_url`, so a server switch in between can never pair one
+    /// origin's request with another origin's token.
+    pub fn token_for(&self, origin: &str) -> Result<Option<DeviceToken>, TokenError> {
+        self.tokens.load(origin)
+    }
+
     pub fn save_token(&self, origin: &str, token: &DeviceToken) -> Result<(), TokenError> {
         let _w = lock(&self.token_write);
         self.tokens.save(origin, token)

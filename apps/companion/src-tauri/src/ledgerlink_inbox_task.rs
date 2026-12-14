@@ -31,6 +31,11 @@ pub const POLL_EVERY: Duration = Duration::from_secs(5 * 60);
 /// [`Plan::Keep`]'s reason when the token store cannot be read.
 pub const TOKEN_UNREADABLE: &str = "token store unreadable";
 
+/// [`Plan::Keep`]'s reason when the server, link, WoW folder or gate changed
+/// while the request was out: its answer is dropped, and the change's own
+/// kick runs a fresh poll.
+pub const SUPERSEDED: &str = "the settings changed during the request";
+
 /// What one flavor's `Inbox.lua` got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileAction {
@@ -191,23 +196,64 @@ async fn apply(dir: PathBuf, plan: Plan) -> Vec<(String, FileAction)> {
     tokio::task::spawn_blocking(job).await.unwrap_or_default()
 }
 
+/// The WoW folder changed since the last poll: clear the previous root's
+/// inbox (D13's clear-only rule, the same guarded write). A missing or
+/// unreadable old folder has no flavors and is skipped silently.
+async fn leave_previous_root(rt: &Runtime, root: Option<&Path>) {
+    let Some(old) = rt.swap_inbox_root(root.map(Path::to_path_buf)) else {
+        return;
+    };
+    if root == Some(old.as_path()) {
+        return;
+    }
+    let job = move || clear_inbox(&old);
+    let actions = tokio::task::spawn_blocking(job).await.unwrap_or_default();
+    for (flavor, action) in actions {
+        if action == FileAction::Written {
+            let text =
+                format!("cleared LedgerLink Inbox.lua in {flavor} of the previous WoW folder");
+            rt.log_for(WOW_LEDGERLINK.id, text);
+        }
+    }
+}
+
+/// The request's answer still belongs to the current settings: same server,
+/// same link, same WoW folder, and the gate still holds.
+fn still_current(shared: &Shared, rt: &Runtime, sent: &AppConfig, link_gen: u64) -> bool {
+    let now = shared.config();
+    now.server_url == sent.server_url
+        && now.wow_dir == sent.wow_dir
+        && rt.link_gen() == link_gen
+        && gate(&now, true)
+}
+
 /// One poll: check the gate, fetch, write. Returns the plan it followed and
 /// each flavor's action (the caller logs).
 pub async fn poll_once(shared: &Shared, rt: &Runtime) -> (Plan, Vec<(String, FileAction)>) {
+    // One snapshot: the request goes to this origin with this origin's token.
     let cfg = shared.config();
-    let plan = match shared.token() {
+    let link_gen = rt.link_gen();
+    let root = wow_dir(&cfg);
+    leave_previous_root(rt, root.as_deref()).await;
+    let plan = match shared.token_for(&cfg.server_url) {
         // A keychain blip is not an unlink: keep the last file.
         Err(_) => Plan::Keep(TOKEN_UNREADABLE.to_owned()),
         Ok(Some(t)) if gate(&cfg, true) => {
             let fetched = fetch(&cfg.server_url, &t).await;
+            // Checked before a 401's revoke, which moves the link generation.
+            let current = still_current(shared, rt, &cfg, link_gen);
             if matches!(fetched, Err(FetchError::Unauthorized)) {
                 revoke_after_401(shared, rt, &cfg.server_url, &t);
             }
-            plan(fetched)
+            if current {
+                plan(fetched)
+            } else {
+                Plan::Keep(SUPERSEDED.to_owned())
+            }
         }
         Ok(_) => Plan::Clear,
     };
-    let actions = match wow_dir(&cfg) {
+    let actions = match root {
         Some(dir) => apply(dir, plan.clone()).await,
         None => Vec::new(),
     };
@@ -238,28 +284,35 @@ fn note(plan: &Plan, actions: &[(String, FileAction)]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
+/// Poll every `every` and whenever `Runtime::inbox_kick` fires; log what
+/// changed. Never returns.
+pub async fn serve(shared: &Shared, rt: &Runtime, every: Duration) {
+    let mut last: Option<String> = None;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = rt.inbox_kick.notified() => {}
+        }
+        let (plan, actions) = poll_once(shared, rt).await;
+        let line = note(&plan, &actions);
+        // A repeated blip is logged once, not every tick; writes always.
+        let wrote = actions.iter().any(|(_, a)| *a == FileAction::Written);
+        if line.is_some() && (wrote || line != last) {
+            if let Some(text) = &line {
+                rt.log_for(WOW_LEDGERLINK.id, text.clone());
+            }
+        }
+        last = line;
+    }
+}
+
 /// Poll after each `/config` refresh, every [`POLL_EVERY`], after an
-/// accepted `wow-ledgerlink` upload, an unlink or a 401 (all via
+/// accepted `wow-ledgerlink` upload, a link/unlink, a server switch, a 401,
+/// a LedgerLink switch or a WoW folder change (all via
 /// `Runtime::inbox_kick`). Call once from `setup`.
 pub fn start(app: AppHandle, rt: Arc<Runtime>) {
     tauri::async_runtime::spawn(async move {
-        let mut last: Option<String> = None;
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(POLL_EVERY) => {}
-                _ = rt.inbox_kick.notified() => {}
-            }
-            let shared = app.state::<Shared>();
-            let (plan, actions) = poll_once(&shared, &rt).await;
-            let line = note(&plan, &actions);
-            // A repeated blip is logged once, not every tick; writes always.
-            let wrote = actions.iter().any(|(_, a)| *a == FileAction::Written);
-            if line.is_some() && (wrote || line != last) {
-                if let Some(text) = &line {
-                    rt.log_for(WOW_LEDGERLINK.id, text.clone());
-                }
-            }
-            last = line;
-        }
+        let shared = app.state::<Shared>();
+        serve(&shared, &rt, POLL_EVERY).await;
     });
 }

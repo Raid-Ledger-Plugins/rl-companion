@@ -30,6 +30,8 @@ fn save_dir(
     let bridge = app.try_state::<Arc<crate::dev_bridge::DevBridge>>();
     crate::dev_bridge::on_wow_dir_changed(bridge.as_deref().map(|b| &**b), &cfg);
     rt.kick();
+    // The inbox moves with the folder (ROK-2460): clear the old one now.
+    rt.inbox_kick.notify_one();
     Ok(status(app, rt))
 }
 
@@ -83,8 +85,17 @@ pub fn set_ledgerlink_enabled(
             "LedgerLink uploads turned off"
         },
     );
-    rt.kick();
+    collector_setting_saved(&rt, WOW_LEDGERLINK.id);
     Ok(status(&app, &rt))
+}
+
+/// A collector switch was saved: rescan, and for LedgerLink wake the inbox
+/// task too, so switching it off clears `Inbox.lua` now (ROK-2460 D12).
+pub(crate) fn collector_setting_saved(rt: &Runtime, id: &str) {
+    rt.kick();
+    if id == WOW_LEDGERLINK.id {
+        rt.inbox_kick.notify_one();
+    }
 }
 
 #[tauri::command]
@@ -113,7 +124,7 @@ pub fn set_collector_enabled(
     crate::dev_bridge::events::record_toggle(m.id, enabled);
     let verb = if enabled { "on" } else { "off" };
     rt.log_for(m.id, format!("{} uploads turned {verb}", m.display_name));
-    rt.kick();
+    collector_setting_saved(&rt, m.id);
     Ok(status(&app, &rt))
 }
 
@@ -209,6 +220,8 @@ pub async fn refresh_server_config(
     rt: State<'_, Arc<Runtime>>,
 ) -> Result<CollectorStatusDto, String> {
     crate::server_config::refresh(&app, &rt).await;
+    // The inbox gate reads the cached `/config` (ROK-2460 D12).
+    rt.inbox_kick.notify_one();
     Ok(status(&app, &rt))
 }
 

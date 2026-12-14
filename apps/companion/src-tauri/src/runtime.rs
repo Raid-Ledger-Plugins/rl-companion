@@ -249,6 +249,9 @@ pub struct Runtime {
     /// Wakes the LedgerLink inbox task (ROK-2460 §3b): after each `/config`
     /// refresh, an accepted `wow-ledgerlink` upload, an unlink or a 401.
     pub inbox_kick: Notify,
+    /// The WoW folder the inbox task last kept `Inbox.lua` in, so a folder
+    /// change clears the previous installation's inbox first.
+    inbox_root: Mutex<Option<PathBuf>>,
     /// A scan (and its uploads) is running; the updater never installs
     /// mid-upload (updater.rs).
     scanning: AtomicBool,
@@ -295,6 +298,7 @@ impl Runtime {
             kick: Notify::new(),
             config_kick: Notify::new(),
             inbox_kick: Notify::new(),
+            inbox_root: Mutex::new(None),
             scanning: AtomicBool::new(false),
         }
     }
@@ -315,6 +319,12 @@ impl Runtime {
     }
 
     /// Ask the loop for a rescan now.
+    /// Remember `root` as the inbox task's WoW folder; returns the previous one.
+    pub fn swap_inbox_root(&self, root: Option<PathBuf>) -> Option<PathBuf> {
+        let mut cur = self.inbox_root.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::replace(&mut *cur, root)
+    }
+
     pub fn kick(&self) {
         self.kick.notify_one();
     }
@@ -553,6 +563,8 @@ impl Runtime {
         inner.relink = false;
         drop(inner);
         self.config_kick.notify_one();
+        // The new server has no `/config` yet, so the inbox gate is false.
+        self.inbox_kick.notify_one();
     }
 
     /// `/config` answered 401: the token was cleared, so the tiles show the

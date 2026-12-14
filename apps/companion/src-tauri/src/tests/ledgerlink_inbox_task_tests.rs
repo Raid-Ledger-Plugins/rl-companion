@@ -5,14 +5,16 @@
 use super::TOKEN;
 use crate::ledgerlink_inbox::{parse, render, Inbox};
 use crate::ledgerlink_inbox_task::{
-    assigns_inbox, current_inbox_guild_names, gate, poll_once, FileAction, Plan, TOKEN_UNREADABLE,
+    assigns_inbox, current_inbox_guild_names, gate, poll_once, serve, FileAction, Plan, SUPERSEDED,
+    TOKEN_UNREADABLE,
 };
 use crate::runtime::Runtime;
 use crate::state::Shared;
 use crate::token::{DeviceToken, TokenError, TokenStore};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const ROUTE: &str = "/api/companion/v1/ledgerlink-inbox";
@@ -39,8 +41,8 @@ fn inbox_file(wow: &Path, flavor: &str) -> PathBuf {
 struct Env {
     wow: PathBuf,
     server: MockServer,
-    shared: Shared,
-    rt: Runtime,
+    shared: Arc<Shared>,
+    rt: Arc<Runtime>,
 }
 
 /// `_classic_era_` has LedgerLink, `_retail_` has only `Interface/AddOns`.
@@ -70,8 +72,8 @@ async fn env(name: &str) -> Env {
     Env {
         wow,
         server,
-        shared,
-        rt,
+        shared: Arc::new(shared),
+        rt: Arc::new(rt),
     }
 }
 
@@ -427,4 +429,137 @@ async fn an_accepted_wow_upload_an_unlink_and_a_401_wake_the_inbox_task() {
     assert!(kicked(&rt).await, "unlink");
     rt.config_unauthorized();
     assert!(kicked(&rt).await, "401");
+}
+
+/// A token store that runs `hook` on its first load and records the origins
+/// asked for (ROK-2460 P1: a server switch mid-poll).
+#[derive(Default)]
+struct HookStore {
+    inner: crate::token::MemoryStore,
+    loads: Mutex<Vec<String>>,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+struct HookHandle(Arc<HookStore>);
+
+impl TokenStore for HookHandle {
+    fn load(&self, origin: &str) -> Result<Option<DeviceToken>, TokenError> {
+        self.0.loads.lock().expect("loads").push(origin.to_owned());
+        let hook = self.0.hook.lock().expect("hook").take();
+        if let Some(run) = hook {
+            run();
+        }
+        self.0.inner.load(origin)
+    }
+    fn save(&self, origin: &str, token: &DeviceToken) -> Result<(), TokenError> {
+        self.0.inner.save(origin, token)
+    }
+    fn clear(&self, origin: &str) -> Result<(), TokenError> {
+        self.0.inner.clear(origin)
+    }
+}
+
+/// The user switches from server A to server B while a poll reads its token:
+/// A only ever sees A's token, B's token is never looked up for A, and A's
+/// late answer writes nothing.
+#[tokio::test]
+async fn a_server_switch_mid_poll_never_pairs_origins_and_drops_the_late_answer() {
+    let e = env("server-switch").await;
+    let b = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&b)
+        .await;
+    e.server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(ROUTE))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(fixture("one-guild.json"), "application/json"),
+        )
+        .expect(1)
+        .mount(&e.server)
+        .await;
+    let store = Arc::new(HookStore::default());
+    let b_token = DeviceToken::parse(&TOKEN.replace("AbCd", "ZzZz")).expect("b token");
+    let shared = Arc::new(Shared::new(
+        super::temp_dir("inbox-task-switch-cfg").join("config.json"),
+        Box::new(HookHandle(store.clone())),
+    ));
+    let cfg = e.shared.config();
+    shared.update_config(|c| *c = cfg).expect("save config");
+    let a_token = DeviceToken::parse(TOKEN).expect("a token");
+    shared.save_token(&e.server.uri(), &a_token).expect("a");
+    shared.save_token(&b.uri(), &b_token).expect("b");
+    let weak: Weak<Shared> = Arc::downgrade(&shared);
+    let b_url = b.uri();
+    *store.hook.lock().expect("hook") = Some(Box::new(move || {
+        if let Some(s) = weak.upgrade() {
+            s.update_config(|c| c.server_url = b_url).expect("switch");
+        }
+    }));
+    let (plan, actions) = poll_once(&shared, &e.rt).await;
+    assert_eq!(*store.loads.lock().expect("loads"), vec![e.server.uri()]);
+    assert_eq!(plan, Plan::Keep(SUPERSEDED.to_owned()));
+    assert!(actions.is_empty());
+    assert!(!inbox_file(&e.wow, ERA).exists(), "late answer written");
+    e.server.verify().await;
+    b.verify().await;
+}
+
+async fn until_file(p: &Path, want: &str) -> bool {
+    let wait = async {
+        while std::fs::read_to_string(p).ok().as_deref() != Some(want) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn switching_the_collector_off_clears_the_inbox_without_waiting_for_the_timer() {
+    let e = env("toggle-off").await;
+    let file = inbox_file(&e.wow, ERA);
+    std::fs::write(&file, rendered("one-guild.json")).expect("era");
+    let (s, r) = (e.shared.clone(), e.rt.clone());
+    let task = tokio::spawn(async move { serve(&s, &r, Duration::from_secs(3600)).await });
+    e.shared
+        .update_config(|c| c.set_collector_enabled("wow-ledgerlink", false))
+        .expect("save");
+    crate::collector_commands::collector_setting_saved(&e.rt, "wow-ledgerlink");
+    let cleared = until_file(&file, &empty()).await;
+    task.abort();
+    assert!(cleared, "Inbox.lua still holds the old inbox");
+}
+
+#[tokio::test]
+async fn a_wow_folder_change_clears_the_old_root_and_fills_the_new_one() {
+    let e = env("folder-change").await;
+    answer(&e, 200, Some(fixture("one-guild.json"))).await;
+    poll_once(&e.shared, &e.rt).await;
+    let old = inbox_file(&e.wow, ERA);
+    assert_eq!(read(&old), rendered("one-guild.json"));
+    let new_wow = e.wow.with_file_name("World of Warcraft 2");
+    std::fs::create_dir_all(ll(&new_wow, ERA)).expect("new era");
+    e.shared
+        .update_config(|c| c.wow_dir = new_wow.to_string_lossy().into_owned())
+        .expect("save");
+    answer(&e, 200, Some(fixture("realmed-guild.json"))).await;
+    let (_, actions) = poll_once(&e.shared, &e.rt).await;
+    assert_eq!(actions, vec![(ERA.to_owned(), FileAction::Written)]);
+    assert_eq!(read(&old), empty(), "old root kept its inbox");
+    assert_eq!(
+        read(&inbox_file(&new_wow, ERA)),
+        rendered("realmed-guild.json")
+    );
+    // A vanished previous folder is skipped silently.
+    std::fs::remove_dir_all(&new_wow).expect("remove");
+    e.shared
+        .update_config(|c| c.wow_dir = e.wow.to_string_lossy().into_owned())
+        .expect("save");
+    let (_, actions) = poll_once(&e.shared, &e.rt).await;
+    assert_eq!(actions[0], (ERA.to_owned(), FileAction::Written));
 }
