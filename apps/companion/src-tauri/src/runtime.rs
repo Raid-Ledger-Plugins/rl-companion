@@ -246,6 +246,12 @@ pub struct Runtime {
     kick: Notify,
     /// Wakes the `/config` refresh task (after link, on a deferral).
     pub config_kick: Notify,
+    /// Wakes the LedgerLink inbox task (ROK-2460 §3b): after each `/config`
+    /// refresh, an accepted `wow-ledgerlink` upload, an unlink or a 401.
+    pub inbox_kick: Notify,
+    /// The WoW folder the inbox task last kept `Inbox.lua` in, so a folder
+    /// change clears the previous installation's inbox first.
+    inbox_root: Mutex<Option<PathBuf>>,
     /// A scan (and its uploads) is running; the updater never installs
     /// mid-upload (updater.rs).
     scanning: AtomicBool,
@@ -291,6 +297,8 @@ impl Runtime {
             }),
             kick: Notify::new(),
             config_kick: Notify::new(),
+            inbox_kick: Notify::new(),
+            inbox_root: Mutex::new(None),
             scanning: AtomicBool::new(false),
         }
     }
@@ -311,6 +319,12 @@ impl Runtime {
     }
 
     /// Ask the loop for a rescan now.
+    /// Remember `root` as the inbox task's WoW folder; returns the previous one.
+    pub fn swap_inbox_root(&self, root: Option<PathBuf>) -> Option<PathBuf> {
+        let mut cur = self.inbox_root.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::replace(&mut *cur, root)
+    }
+
     pub fn kick(&self) {
         self.kick.notify_one();
     }
@@ -399,6 +413,10 @@ impl Runtime {
             }
         }
         drop(inner);
+        if fx.ok && pending.contract == crate::manifest::WOW_LEDGERLINK.contract_id {
+            // The server may have learned the game caught up (ROK-2460 U8).
+            self.inbox_kick.notify_one();
+        }
         let path = scan_report::upload_times_path(&self.sent_path);
         if let Some(Err(e)) = uploads.map(|u| u.save(&path)) {
             self.log(format!("Could not save upload times ({e})"));
@@ -484,6 +502,7 @@ impl Runtime {
         set_link(&mut inner, Ok(false));
         drop(inner);
         self.kick();
+        self.inbox_kick.notify_one();
     }
 
     /// Remember per-collector lines (text and status together) and the 401
@@ -544,6 +563,8 @@ impl Runtime {
         inner.relink = false;
         drop(inner);
         self.config_kick.notify_one();
+        // The new server has no `/config` yet, so the inbox gate is false.
+        self.inbox_kick.notify_one();
     }
 
     /// `/config` answered 401: the token was cleared, so the tiles show the
@@ -553,6 +574,8 @@ impl Runtime {
         inner.link_gen += 1;
         inner.relink = true;
         set_link(&mut inner, Ok(false));
+        drop(inner);
+        self.inbox_kick.notify_one();
     }
 
     /// The `/config` fetch state (reachability, covers, debounce).
@@ -800,7 +823,8 @@ async fn scan_and_upload(app: &AppHandle, rt: &Runtime) {
     let cfg = app.state::<Shared>().config();
     let registry = CollectorRegistry::from_config(&cfg);
     let shared = app.state::<Shared>();
-    let token = shared.token();
+    // Same origin as `cfg`: never another server's token (see `token_for`).
+    let token = shared.token_for(&cfg.server_url);
     let linked = token
         .as_ref()
         .map(Option::is_some)
